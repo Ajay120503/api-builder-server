@@ -13,6 +13,25 @@ const invalidate = (slug, apiId) => {
 };
 
 /**
+ * Serialize an Api (or array of Apis) and replace the virtual `baseUrl` (path-only)
+ * with the absolute URL derived from the current request's host. This makes the
+ * API self-aware of its public URL in any deployment — no hardcoded hosts.
+ */
+const serializeApi = (apiDoc, req) => {
+  if (!apiDoc) return apiDoc;
+  const obj = typeof apiDoc.toObject === 'function' ? apiDoc.toObject() : { ...apiDoc };
+  if (obj.slug) {
+    obj.baseUrl = Api.buildBaseUrl(obj, req);
+  }
+  return obj;
+};
+
+const serializeMany = (docs, req) => {
+  if (Array.isArray(docs)) return docs.map((d) => serializeApi(d, req));
+  return serializeApi(docs, req);
+};
+
+/**
  * @desc    Create new API
  * @route   POST /api/apis
  * @access  Private
@@ -48,10 +67,8 @@ exports.createApi = async (req, res, next) => {
       version: version || '1.0.0',
     });
 
-    return success(res, 'API created successfully', api, null, 201);
-  } catch (err) {
-    next(err);
-  }
+    return success(res, 'API created successfully', serializeApi(api, req), null, 201);
+  } catch (err) { next(err); }
 };
 
 /**
@@ -65,11 +82,9 @@ exports.listApis = async (req, res, next) => {
 
     const filter = { owner: req.user._id };
     if (req.query.includeDeleted !== 'true') filter.status = { $ne: 'deleted' };
-
     if (req.query.status && ['active', 'suspended', 'deleted'].includes(req.query.status)) {
       filter.status = req.query.status;
     }
-
     if (req.query.search) {
       filter.$or = [
         { name: { $regex: req.query.search, $options: 'i' } },
@@ -84,10 +99,8 @@ exports.listApis = async (req, res, next) => {
       Api.countDocuments(filter),
     ]);
 
-    return paginated(res, 'APIs retrieved successfully', apis, page, limit, total);
-  } catch (err) {
-    next(err);
-  }
+    return paginated(res, 'APIs retrieved successfully', serializeMany(apis, req), page, limit, total);
+  } catch (err) { next(err); }
 };
 
 /**
@@ -95,19 +108,16 @@ exports.listApis = async (req, res, next) => {
  */
 exports.getApi = async (req, res, next) => {
   try {
-    const api = await Api.findOne({
-      slug: req.params.slug,
-      owner: req.user._id,
-    }).populate('owner', 'name email');
+    const api = await Api.findOne({ slug: req.params.slug, owner: req.user._id })
+      .populate('owner', 'name email');
 
     if (!api) return error(res, 'API not found', 404);
 
     const endpoints = await Endpoint.find({ api: api._id }).sort({ createdAt: 1 });
+    const apiObj = serializeApi(api, req);
 
-    return success(res, 'API retrieved', { ...api.toObject(), endpoints });
-  } catch (err) {
-    next(err);
-  }
+    return success(res, 'API retrieved', { ...apiObj, endpoints });
+  } catch (err) { next(err); }
 };
 
 /**
@@ -118,17 +128,15 @@ exports.updateApi = async (req, res, next) => {
     const api = await Api.findOne({ slug: req.params.slug, owner: req.user._id });
     if (!api) return error(res, 'API not found', 404);
 
-    const allowedFields = ['name', 'description', 'isPublic', 'requiresAuth', 'rateLimit', 'tags', 'version'];
-    for (const f of allowedFields) {
+    const allowed = ['name', 'description', 'isPublic', 'requiresAuth', 'rateLimit', 'tags', 'version'];
+    for (const f of allowed) {
       if (req.body[f] !== undefined) api[f] = req.body[f];
     }
     await api.save();
     invalidate(api.slug, api._id);
 
-    return success(res, 'API updated successfully', api);
-  } catch (err) {
-    next(err);
-  }
+    return success(res, 'API updated successfully', serializeApi(api, req));
+  } catch (err) { next(err); }
 };
 
 /**
@@ -144,9 +152,7 @@ exports.deleteApi = async (req, res, next) => {
     invalidate(api.slug, api._id);
 
     return success(res, 'API deleted successfully', { slug: api.slug, status: api.status });
-  } catch (err) {
-    next(err);
-  }
+  } catch (err) { next(err); }
 };
 
 /**
@@ -161,10 +167,8 @@ exports.suspendApi = async (req, res, next) => {
     await api.save();
     invalidate(api.slug, api._id);
 
-    return success(res, 'API suspended', api);
-  } catch (err) {
-    next(err);
-  }
+    return success(res, 'API suspended', serializeApi(api, req));
+  } catch (err) { next(err); }
 };
 
 /**
@@ -179,10 +183,8 @@ exports.activateApi = async (req, res, next) => {
     await api.save();
     invalidate(api.slug, api._id);
 
-    return success(res, 'API activated', api);
-  } catch (err) {
-    next(err);
-  }
+    return success(res, 'API activated', serializeApi(api, req));
+  } catch (err) { next(err); }
 };
 
 /**
@@ -200,10 +202,7 @@ exports.duplicateApi = async (req, res, next) => {
     while (await Api.findOne({ slug })) {
       attempt += 1;
       slug = `${baseSlug}-${Math.random().toString(36).substring(2, 7)}`;
-      if (attempt > 5) {
-        slug = uniqueSlug(`${source.name}-copy`);
-        break;
-      }
+      if (attempt > 5) { slug = uniqueSlug(`${source.name}-copy`); break; }
     }
 
     const newApi = await Api.create({
@@ -221,25 +220,21 @@ exports.duplicateApi = async (req, res, next) => {
 
     const endpoints = await Endpoint.find({ api: source._id });
     if (endpoints.length) {
-      await Endpoint.insertMany(
-        endpoints.map((e) => ({
-          api: newApi._id,
-          method: e.method,
-          path: e.path,
-          description: e.description,
-          requiresAuth: e.requiresAuth,
-          mockResponse: e.mockResponse,
-          responseStatus: e.responseStatus,
-          responseHeaders: e.responseHeaders,
-          isActive: e.isActive,
-        }))
-      );
+      await Endpoint.insertMany(endpoints.map((e) => ({
+        api: newApi._id,
+        method: e.method,
+        path: e.path,
+        description: e.description,
+        requiresAuth: e.requiresAuth,
+        mockResponse: e.mockResponse,
+        responseStatus: e.responseStatus,
+        responseHeaders: e.responseHeaders,
+        isActive: e.isActive,
+      })));
     }
 
-    return success(res, 'API duplicated successfully', newApi, null, 201);
-  } catch (err) {
-    next(err);
-  }
+    return success(res, 'API duplicated successfully', serializeApi(newApi, req), null, 201);
+  } catch (err) { next(err); }
 };
 
 /**
@@ -250,18 +245,9 @@ exports.getApiStats = async (req, res, next) => {
     const api = await Api.findOne({ slug: req.params.slug, owner: req.user._id });
     if (!api) return error(res, 'API not found', 404);
 
-    const now = new Date();
-    const startOfDay = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+    const startOfDay = new Date(); startOfDay.setHours(0, 0, 0, 0);
 
-    const [
-      totalRequests,
-      todayRequests,
-      errorCount,
-      avgResponseTimeAgg,
-      topEndpointsAgg,
-      methodBreakdownAgg,
-      last24hBuckets,
-    ] = await Promise.all([
+    const [totalRequests, todayRequests, errorCount, avgResponseTimeAgg, topEndpointsAgg, methodBreakdownAgg, last24hBuckets] = await Promise.all([
       Log.countDocuments({ api: api._id }),
       Log.countDocuments({ api: api._id, timestamp: { $gte: startOfDay } }),
       Log.countDocuments({ api: api._id, statusCode: { $gte: 400 } }),
@@ -269,8 +255,7 @@ exports.getApiStats = async (req, res, next) => {
       Log.aggregate([
         { $match: { api: api._id, endpoint: { $ne: null } } },
         { $group: { _id: '$endpoint', count: { $sum: 1 } } },
-        { $sort: { count: -1 } },
-        { $limit: 5 },
+        { $sort: { count: -1 } }, { $limit: 5 },
         { $lookup: { from: 'endpoints', localField: '_id', foreignField: '_id', as: 'endpoint' } },
         { $unwind: '$endpoint' },
         { $project: { _id: 1, count: 1, method: '$endpoint.method', path: '$endpoint.path' } },
@@ -284,17 +269,13 @@ exports.getApiStats = async (req, res, next) => {
     ]);
 
     return success(res, 'API stats retrieved', {
-      totalRequests,
-      todayRequests,
-      errorCount,
+      totalRequests, todayRequests, errorCount,
       avgResponseTime: avgResponseTimeAgg[0] ? Math.round(avgResponseTimeAgg[0].avg) : 0,
       topEndpoints: topEndpointsAgg,
       methodBreakdown: methodBreakdownAgg,
       last24h: last24hBuckets,
     });
-  } catch (err) {
-    next(err);
-  }
+  } catch (err) { next(err); }
 };
 
 /**
@@ -326,9 +307,7 @@ exports.getApiLogs = async (req, res, next) => {
     ]);
 
     return paginated(res, 'Logs retrieved', logs, page, limit, total);
-  } catch (err) {
-    next(err);
-  }
+  } catch (err) { next(err); }
 };
 
 /**
@@ -349,14 +328,14 @@ exports.getApiDocs = async (req, res, next) => {
         responses: {
           [ep.responseStatus]: {
             description: 'Mock response',
-            content: {
-              'application/json': { schema: { type: 'object' }, example: ep.mockResponse },
-            },
+            content: { 'application/json': { schema: { type: 'object' }, example: ep.mockResponse } },
           },
         },
         ...(ep.requiresAuth && { security: [{ ApiKeyAuth: [] }] }),
       };
     }
+
+    const baseUrl = Api.buildBaseUrl(api.toObject(), req);
 
     return success(res, 'OpenAPI spec generated', {
       openapi: '3.0.3',
@@ -366,15 +345,11 @@ exports.getApiDocs = async (req, res, next) => {
         version: api.version,
         contact: { name: req.user.name, email: req.user.email },
       },
-      servers: [{ url: api.baseUrl, description: 'Production' }],
+      servers: [{ url: baseUrl, description: 'Production' }],
       paths,
       components: {
-        securitySchemes: {
-          ApiKeyAuth: { type: 'apiKey', in: 'header', name: 'X-API-Key' },
-        },
+        securitySchemes: { ApiKeyAuth: { type: 'apiKey', in: 'header', name: 'X-API-Key' } },
       },
     });
-  } catch (err) {
-    next(err);
-  }
+  } catch (err) { next(err); }
 };

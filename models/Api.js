@@ -38,10 +38,6 @@ const apiSchema = new mongoose.Schema(
       type: String,
       default: '1.0.0',
     },
-    baseUrl: {
-      type: String,
-      default: '',
-    },
     isPublic: {
       type: Boolean,
       default: true,
@@ -68,19 +64,37 @@ const apiSchema = new mongoose.Schema(
       type: Date,
     },
   },
-  { timestamps: true }
+  {
+    timestamps: true,
+    toJSON: { virtuals: true },
+    toObject: { virtuals: true },
+  }
 );
 
-// Generate baseUrl before save
-apiSchema.pre('save', function (next) {
-  if (this.isNew && !this.baseUrl) {
-    const baseDomain = process.env.BASE_DOMAIN || 'http://localhost:5000';
-    this.baseUrl = `${baseDomain}/execute/${this.slug}`;
-  }
-  next();
+/**
+ * Virtual: returns the executor path (host-agnostic).
+ * Use this to build the public URL on the client using `window.location.origin`.
+ */
+apiSchema.virtual('baseUrl').get(function () {
+  return `/execute/${this.slug}`;
 });
 
-// Index for search
+/**
+ * Helper: given a request object, build the full absolute baseUrl.
+ * Falls back to BASE_DOMAIN env var (for non-HTTP contexts like seed scripts).
+ */
+apiSchema.statics.buildBaseUrl = function (api, req) {
+  if (req && req.protocol && req.get) {
+    return `${req.protocol}://${req.get('host')}/execute/${api.slug}`;
+  }
+  const base = process.env.BASE_DOMAIN || process.env.SERVER_URL || '';
+  if (base) {
+    return `${base.replace(/\/$/, '')}/execute/${api.slug}`;
+  }
+  return `/execute/${api.slug}`;
+};
+
+// Text index for search
 apiSchema.index({ name: 'text', description: 'text', tags: 'text' });
 
 module.exports = mongoose.model('Api', apiSchema);
